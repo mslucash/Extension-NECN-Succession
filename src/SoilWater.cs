@@ -63,6 +63,7 @@ namespace Landis.Extension.Succession.NECN
             double litterBiomass = (SiteVars.SurfaceStructural[site].Carbon + SiteVars.SurfaceMetabolic[site].Carbon) * 2.0;
             double deadBiomass = SiteVars.SurfaceDeadWood[site].Carbon / 0.47;
             double soilWater = SiteVars.SoilWater[site];
+            double startSoilWater = soilWater;  // soil water carried over from last month, before this month's rain and snowmelt
             //if(OtherData.CalibrateMode) 
             //    PlugIn.ModelCore.UI.WriteLine("    SoilWater:  Initial soil water = {0}", soilWater);
             double liquidSnowpack = SiteVars.LiquidSnowPack[site];
@@ -241,20 +242,20 @@ namespace Landis.Extension.Succession.NECN
 
             // Calculate actual evapotranspiration.  This equation is derived from the stand equation for calculating AET from PET
             //  Bergström, 1992
-            double tempAET = 0.0;
+            //double tempAET = 0.0;
 
-            if (soilWater - waterEmpty >= remainingPET)
+            //if (soilWater - waterEmpty >= remainingPET)
 
-            {
-                tempAET = remainingPET;
-            }
-            else
-            {
-                //otherwise AET is limited by soil water
-                tempAET = Math.Min(remainingPET * ((soilWater - waterEmpty) / (waterFull - waterEmpty)), soilWater - waterEmpty);
-            }
+            //{
+            //    tempAET = remainingPET;
+            //}
+            //else
+            //{
+            //    //otherwise AET is limited by soil water
+            //    tempAET = Math.Min(remainingPET * ((soilWater - waterEmpty) / (waterFull - waterEmpty)), soilWater - waterEmpty);
+            //}
 
-            tempAET = Math.Max(tempAET, 0.0);
+            //tempAET = Math.Max(tempAET, 0.0);
 
             /*Here's the original equation from Bergstom (1992) HBV model: https://github.com/mxgiuliani00/hbv/blob/master/hbv_model.cpp
             It allows soil moisture to be drawn down to zero, with it becoming more difficult when soil moisture is below waterEmpty
@@ -268,8 +269,20 @@ namespace Landis.Extension.Succession.NECN
             */
 
 
+
             //PlugIn.ModelCore.UI.WriteLine("Month={0}, soilWater = {1}, waterEmpty = {2}, waterFull = {3}.", month, soilWater, waterEmpty, waterFull);
             //
+            //Calculate actual evapotranspiration with Thornthwaite - Mather drawdown(Thornthwaite and Mather 1955;
+            // as in TerraClimate, Abatzoglou et al. 2018). This month's water input (rain and snowmelt, less surface
+            // evaporation and storm flow) meets PET first. The rest of the demand draws on the plant-available water
+            // stored at the start of the month, at a rate proportional to how full the soil is, so that
+            // available water falls as stored * exp(-unmet PET / capacity).
+            // The code above took the full remaining PET whenever available water was at least that large, and so
+            // kept transpiration at the potential rate until the soil was nearly empty; the soil then emptied in a
+            // single month. 
+
+            double tempAET = ActualEvapotranspiration(soilWater, startSoilWater, waterEmpty, waterFull, remainingPET);
+
             //Subtract ET from soil water content
             soilWater = Math.Max(soilWater - tempAET, 0.0); 
             AET = Math.Max(AET + tempAET, 0.0);
@@ -281,7 +294,12 @@ namespace Landis.Extension.Succession.NECN
             availableWaterMin = Math.Max(soilWater - waterEmpty, 0.0); //minimum amount of water for the month, aside from baseflow
 
             //Leaching occurs. Drain baseflow fraction from soil water
-            baseFlow = soilWater * baseFlowFraction; //Calculate baseflow as proportion of remaining soil water; this can draw down soil water below PWP
+            //baseFlow = soilWater * baseFlowFraction; //Calculate baseflow as proportion of remaining soil water; this can draw down soil water below PWP
+            //baseFlow = Math.Max(baseFlow, 0.0); // make sure baseflow >= 0 
+
+            //this prevents leaching below the wilting point
+            baseFlow = BaseFlow(soilWater, waterEmpty, baseFlowFraction);
+            //baseFlow = Math.Max(soilWater - waterEmpty, 0.0) * baseFlowFraction;
             baseFlow = Math.Max(baseFlow, 0.0); // make sure baseflow >= 0 
             soilWater = Math.Max(soilWater - baseFlow, 0.0);  //remove baseFlow from soil water
 
@@ -299,7 +317,11 @@ namespace Landis.Extension.Succession.NECN
 
             // SF added meanSoilWater as variable to calculate volumetric water to compare to empirical sources
             // such as FluxNet or Climate Reference Network data. Actual end-of-month soil moisture is tracked in SoilWater.
-            double meanSoilWater = (waterMax + soilWater) / 2.0;          
+            //double meanSoilWater = (waterMax + soilWater) / 2.0;
+
+            //capping the high point at FC, given gravitational water drains in days and is not held throughout the month            
+            double meanSoilWater = MeanSoilWater(waterMax, soilWater, waterFull);
+
             //PlugIn.ModelCore.UI.WriteLine("   availableWaterMax = {0}, availableWaterMin = {1}, soilWater = {2}", 
             //   availableWaterMax, availableWaterMin, soilWater);
 
@@ -338,308 +360,7 @@ namespace Landis.Extension.Succession.NECN
             SiteVars.DryDays[site] += CalculateDryDays(month, beginGrowing, endGrowing, waterEmpty, soilWater, waterMax);
             return;
         }
-/*
-        public static void Run_Henne(int year, int month, double liveBiomass, Site site, out double baseFlow, out double stormFlow, out double AET)
-        {
-            //     Original Water Submodel for Century - written by Bill Parton
-            //     Updated from Fortran 4 - rm 2/92
-            //     Rewritten by Bill Pulliam - 9/94
-            //     Rewritten by Melissa Lucash - 11/2014
-            //     Rewritten by Paul Henne, USGS - 6/2020
-
-            //SF removed this mode for NECN v7. It can be replicated by setting baseflow = 0 and stormflow = 0.
-
-
-            //...Initialize Local Variables
-            double addToSoil = 0.0;
-            double bareSoilEvap = 0.0;
-            baseFlow = 0.0;
-            double snow = 0.0;
-            stormFlow = 0.0;
-            double actualET = 0.0;
-            double remainingPET = 0.0;
-            double priorWaterAvail = SiteVars.PlantAvailableWater[site];
-            //double waterFull = 0.0;
-
-            //...Calculate external inputs
-            IEcoregion ecoregion = PlugIn.ModelCore.Ecoregion[site];
-
-            double litterBiomass = (SiteVars.SurfaceStructural[site].Carbon + SiteVars.SurfaceMetabolic[site].Carbon) * 2.0;
-            double deadBiomass = SiteVars.SurfaceDeadWood[site].Carbon / 0.47;
-            double soilWaterContent = SiteVars.SoilWaterContent[site];
-            double liquidSnowpack = SiteVars.LiquidSnowPack[site];
-
-            Precipitation = ClimateRegionData.AnnualWeather[ecoregion].MonthlyPrecip[month];
-            tave = ClimateRegionData.AnnualWeather[ecoregion].MonthlyTemp[month];
-            tmax = ClimateRegionData.AnnualWeather[ecoregion].MonthlyMaxTemp[month];
-            tmin = ClimateRegionData.AnnualWeather[ecoregion].MonthlyMinTemp[month];
-            PET = ClimateRegionData.AnnualWeather[ecoregion].MonthlyPET[month];
-            daysInMonth = AnnualClimate.DaysInMonth(month, year);
-            beginGrowing = ClimateRegionData.AnnualWeather[ecoregion].BeginGrowing;
-            endGrowing = ClimateRegionData.AnnualWeather[ecoregion].EndGrowing;
-
-            double wiltingPoint = SiteVars.SoilWiltingPoint[site];
-            double soilDepth = SiteVars.SoilDepth[site];
-            double fieldCapacity = SiteVars.SoilFieldCapacity[site];
-            double stormFlowFraction = SiteVars.SoilStormFlowFraction[site];
-            double baseFlowFraction = SiteVars.SoilBaseFlowFraction[site];
-            double drain = SiteVars.SoilDrain[site];
-            double availableWaterMax = 0.0;  //amount of water available after precipitation and snowmelt (over-estimate of available water)
-            double availableWaterMin = 0.0;   //amount of water available after stormflow (runoff) evaporation and transpiration, but before baseflow/leaching (under-estimate of available water)
-            double availableWater = 0.0;     //amount of water deemed available to the trees, which will be the average between the max and min
-
-            double waterFull = soilDepth * fieldCapacity;  //units of cm
-            double waterEmpty = wiltingPoint * soilDepth;  // cm
-            if (waterFull == waterEmpty || wiltingPoint > fieldCapacity)
-            {
-                throw new ApplicationException(string.Format("Field Capacity and Wilting Point EQUAL or wilting point {0} > field capacity {1}.  Row={2}, Column={3}", wiltingPoint, fieldCapacity, site.Location.Row, site.Location.Column));
-            }
-
-
-            //Adjust PET at the pixel scale for slope and aspect following Bugmann 1994, p 82 and Schumacher 2004, p. 114.
-            //If slope and aspect are not provided, then SlAsp is zero and has no effect on PET
-            //First calculate slope and aspect modifier (SlAsp)
-
-            double slope = SiteVars.Slope[site];
-            double aspect = SiteVars.Aspect[site];
-            double SlAsp = CalculateSlopeAspectEffect(slope, aspect);
-
-            //PlugIn.ModelCore.UI.WriteLine("Slope = {0}, Aspect = {1}, SlAsp = {2}", slope, aspect, SlAsp);
-
-            if (SlAsp > 0)
-            {
-                PET = PET * (1 + SlAsp * 0.125);
-            }
-            else
-            {
-                PET = PET * (1 + SlAsp * 0.063);
-            }
-
-            //...Calculating snow pack first. Occurs when mean monthly air temperature is equal to or below freezing,
-            //     precipitation is in the form of snow.
-
-            if (tmin <= 0.0) // Use tmin to dictate whether it snows or rains. 
-            {
-                snow = Precipitation;
-                Precipitation = 0.0;
-                liquidSnowpack += snow;  //only tracking liquidsnowpack (water equivalent) and not the actual amount of snow on the ground (i.e. not snowpack).
-                PlugIn.ModelCore.UI.WriteLine("Let it snow and add it to soil! snow={0}, loquidsnowpack={1}.", snow, liquidSnowpack);
-            }
-            else
-            {
-                //PH: Accumulate precipitation and snowmelt before adding to soil so that interception and soil evaporation can come out first
-                addToSoil += Precipitation;
-                //soilWaterContent += H2Oinputs;
-                PlugIn.ModelCore.UI.WriteLine("Let it rain and add it to soil! rain={0}, soilWaterContent={1}.", addToSoil, soilWaterContent);
-            }
-
-            PlugIn.ModelCore.UI.WriteLine("   snow before melting = {0}", liquidSnowpack);
-            //...Then melt snow if there is snow on the ground and air temperature (tmax) is above minimum.            
-            if (liquidSnowpack > 0.0 && tmax > 0.0)
-            {
-                //...Calculate the amount of snow to melt:
-                //This relationship ultimately derives from http://www.nps.gov/yose/planyourvisit/climate.htm which described the relationship between snow melting and air temp.
-                //Documentation for the regression equation is in spreadsheet called WaterCalcs.xls by M. Lucash
-                double snowMeltFraction = Math.Max((tmax * 0.05) + 0.024, 0.0);//This equation assumes a linear increase in the fraction of snow that melts as a function of air temp.  
-
-                if (snowMeltFraction > 1.0)
-                    snowMeltFraction = 1.0;
-
-                //PH: 
-                double snowmelt = liquidSnowpack * snowMeltFraction;  //PH: Add melted snow to addToSoil. Amount of liquidsnowpack that melts = liquidsnowpack multiplied by the fraction that melts.
-                                                                //addToSoil = liquidSnowpack * snowMeltFraction;  //Amount of liquidsnowpack that melts = liquidsnowpack multiplied by the fraction that melts.
-                addToSoil += snowmelt;
-                //Subtracted melted snow from snowpack and add it to the soil
-                liquidSnowpack = Math.Max(liquidSnowpack - snowmelt, 0.0);
-
-                //PH: Add to soil later. 
-                //soilWaterContent += addToSoil;
-            }
-
-
-            PlugIn.ModelCore.UI.WriteLine("   snow before evaporation = {0}", liquidSnowpack);
-
-            // Calculate the max amout of water available to trees, an over-estimate of the water available to trees.  It only reflects precip and melting of precip.
-            //PH:  I moved this variable down for now so that soilEvaporation comes out first.
-            //availableWaterMax = soilWaterContent;
-
-            remainingPET = PET;
-
-            //...Evaporate water from the snow pack (rewritten by Pulliam 9/94)
-            //...Coefficient 0.87 relates to heat of fusion for ice vs. liquid water
-            if (liquidSnowpack > 0.0)
-            {
-                //...Calculate cm of snow that remaining pet energy can evaporate:
-                double evaporatedSnow = PET * 0.87;
-
-                //...Don't evaporate more snow than actually exists:
-                if (evaporatedSnow > liquidSnowpack)
-                    evaporatedSnow = liquidSnowpack;
-
-                liquidSnowpack = liquidSnowpack - evaporatedSnow;
-
-                //...Decrement remaining pet by energy used to evaporate snow:
-                //PH: CENTURY code divides evaporatedSnow by 0.87 so it matches the PET used to melt snow.
-                remainingPET = Math.Max(remainingPET - evaporatedSnow / 0.87, 0.0);
-
-            }
-            PlugIn.ModelCore.UI.WriteLine("   snow after evaporation = {0}", liquidSnowpack);
-            // ********************************************************
-            //...Calculate bare soil water loss and interception  when air temperature is above freezing and no snow cover.
-            //...Mofified 9/94 to allow interception when t < 0 but no snow cover, Pulliam
-            //PH: I moved this up to remove intercepted precipitation and bare soil evaporation from accumulated precipitation and snowmelt before it goes to the soil.
-            if (liquidSnowpack <= 0.0)
-            {
-                //...Calculate total canopy cover and litter, put cap on effects:
-                double standingBiomass = liveBiomass + deadBiomass;
-
-                if (standingBiomass > 800.0) standingBiomass = 800.0;
-                if (litterBiomass > 400.0) litterBiomass = 400.0;
-
-                //...canopy interception, fraction of  precip (canopyIntercept):
-                double canopyIntercept = ((0.0003 * litterBiomass) + (0.0006 * standingBiomass)) * OtherData.WaterLossFactor1;
-
-                //...Bare soil evaporation, fraction of precip (bareSoilEvap):
-                bareSoilEvap = 0.5 * System.Math.Exp((-0.002 * litterBiomass) - (0.004 * standingBiomass)) * OtherData.WaterLossFactor2;
-
-                //...Calculate total surface evaporation losses, maximum allowable is 0.4 * pet. -rm 6/94
-                //remainingPET = PET;
-
-                if (OtherData.CalibrateMode)
-                    PlugIn.ModelCore.UI.WriteLine("   SoilWater:  month={0}, Remaining PET={1}.", month, remainingPET);
-
-                double soilEvaporation = System.Math.Min(((bareSoilEvap + canopyIntercept) * Precipitation), (0.4 * remainingPET));
-
-                if (OtherData.CalibrateMode)
-                    PlugIn.ModelCore.UI.WriteLine("   soilEvaporation = {0}, bareSoilEvap = {1}, canopyIntercept = {2}", 
-                        soilEvaporation, bareSoilEvap, canopyIntercept);
-
-                //Subtract soil evaporation from soil water content
-                //PH: Subtract soilEvaporation from addToSoil so it won't drive down soil water. 
-                //PH: SoilEvaporation represents water that evaporates before reaching soil, so should not be subtracted from soil.
-                addToSoil -= soilEvaporation;
-                remainingPET -= soilEvaporation;
-            }
-
-            //PH: Add liquid water to soil
-            soilWaterContent += addToSoil;
-
-            // ********************************************************
-            // Calculate actual evapotranspiration.  This equation is derived from the stand equation for calculating AET from PET
-            // Bergström, 1992
-            // PH: Moved up to take evapotranspiration out before excess drains away. This is different from the CENTURY approach, 
-            // where evaporation is taken out of the add first, but is 
-            // less complex because it does not require partitioning the evaporation if evapotranspiration exceeds addToSoil.
-            // ********************************************************
-
-            //double waterEmpty = wiltingPoint * soilDepth;
-            //waterFull = soilDepth * fieldCapacity;  //units of cm
-            availableWaterMax = soilWaterContent - waterEmpty;
-            double soilWaterMax = soilWaterContent;
-
-            if(OtherData.CalibrateMode) PlugIn.ModelCore.UI.WriteLine("Before calculating AET: Month={0}, soilWaterContent = {1}, remainingPET = {2}, waterFull = {3}, waterEmpty = {4}.",
-                month, soilWaterContent, remainingPET,  waterFull, waterEmpty);
-            if ((soilWaterContent - waterEmpty) >= remainingPET)
-            {
-                actualET = remainingPET;
-            }
-            else
-            {
-                actualET = Math.Min(remainingPET * ((soilWaterContent - waterEmpty) / (waterFull - waterEmpty)), soilWaterContent - waterEmpty);
-            }
-            //actualET = Math.Min(soilWaterContent - waterEmpty, actualET); //SF removed: redundant with line 472
-            actualET = Math.Max(actualET, 0.0);
-
-            AET = actualET;
-            // ********************************************************
-
-            //Subtract transpiration from soil water content
-            soilWaterContent -= actualET;
-
-            //Allow excess water to run off during storm events (stormflow)
-            double waterMovement = 0.0;
-
-            if (soilWaterContent > waterFull)
-            {
-
-                waterMovement = Math.Max((soilWaterContent - waterFull), 0.0); // How much water should move during a storm event, which is based on how much water the soil can hold.
-                soilWaterContent = waterFull;
-
-                //...Compute storm flow.
-                stormFlow = waterMovement * stormFlowFraction;
-
-                // ********************************************************
-                // Subtract stormflow from soil water
-                // PH: Stormflow comes out of excess water
-                // ********************************************************
-            }
-
-            // ********************************************************
-            //PH: add new variable to track excess water and calclulate baseFlow
-            //PH: Remove stormFlow from from excess water
-            waterMovement -= stormFlow;
-            holdingTank += waterMovement;
-            // ********************************************************
-
-
-            // ********************************************************
-            //Leaching occurs. Drain baseflow fraction from holding tank.
-            //PH: Now baseflow comes from holding tank.
-            baseFlow = holdingTank * baseFlowFraction;
-            if (OtherData.CalibrateMode)
-                PlugIn.ModelCore.UI.WriteLine("   SoilWater:  month={0}, baseflow={1}.", month, baseFlow);
-
-            //Subtract baseflow from soil water
-            //PH: Subtract from holding tank instead. To not deplete soil water but still allow estimation of baseFlow.
-            holdingTank -= baseFlow;
-            // ********************************************************
-
-            //Calculate the amount of available water after all the evapotranspiration and leaching has taken place (minimum available water)           
-            //availableWater = Math.Max(soilWaterContent - waterEmpty, 0.0);
-            availableWaterMin = Math.Max(soilWaterContent - waterEmpty, 0.0); 
-
-            //Calculate the final amount of available water to the trees, which is the average of the max and min          
-            availableWater = (availableWaterMax + availableWaterMin) / 2.0;
-
-            // Calculate the final amount of available water to the trees, which is the average of the max and min          
-            // PH: availableWater is affected by my changes, and soilWaterContent should be higher now.  
-            // Therefore, calculating using soilWaterContent directly instead
-
-            double meanSoilWater = (soilWaterMax + soilWaterContent) / 2.0;  //availableWaterMax is the initial soilWaterContent after precip           
-            PlugIn.ModelCore.UI.WriteLine("availableWaterMax = {0}, soilWaterContent = {1}", availableWaterMax, soilWaterContent);
-
-            // Compute the ratio of precipitation to PET
-            double ratioPlantAvailableWaterPET = 0.0;
-            if (PET > 0.0) ratioPlantAvailableWaterPET = availableWater / PET;  //assumes that the ratio is the amount of incoming precip divided by PET.
-
-            SiteVars.AnnualWaterBalance[site] += Precipitation - AET;
-            SiteVars.MonthlyClimaticWaterDeficit[site][Main.Month] = (PET - AET) * 10.0;
-            SiteVars.MonthlyActualEvapotranspiration[site][Main.Month] = AET * 10.0;
-            SiteVars.AnnualClimaticWaterDeficit[site] += (remainingPET - actualET) * 10.0;  // Convert to mm, the standard definition
-            SiteVars.AnnualPotentialEvapotranspiration[site] += PET * 10.0;  // Convert to mm, the standard definition
-            if(OtherData.CalibrateMode) PlugIn.ModelCore.UI.WriteLine("Month={0}, PET={1}, remainingPET = {2}, AET={3}, monthly CWD = {4}," +
-                "cumulative CWD = {5}.", 
-                month, PET, remainingPET, actualET, (remainingPET - actualET) * 10.0, SiteVars.AnnualClimaticWaterDeficit[site]);
-
-            SiteVars.LiquidSnowPack[site] = liquidSnowpack;
-            SiteVars.WaterMovement[site] = waterMovement;
-            SiteVars.PlantAvailableWater[site] = availableWater;  //available to plants for growth     
-            SiteVars.SoilWaterContent[site] = soilWaterContent;
-            SiteVars.MonthlySoilWaterContent[site][Main.Month] = soilWaterContent;
-            SiteVars.MeanSoilWaterContent[site] = meanSoilWater; //mean of lowest soil water and highest soil water
-            SiteVars.MonthlyMeanSoilWaterContent[site][Main.Month] = meanSoilWater;
-
-            SiteVars.SoilTemperature[site] = CalculateSoilTemp(tmin, tmax, liveBiomass, litterBiomass, month);
-            SiteVars.DecayFactor[site] = CalculateDecayFactor((int)OtherData.WaterDecayFunction, SiteVars.SoilTemperature[site], soilWaterContent, ratioPlantAvailableWaterPET, month);
-            SiteVars.AnaerobicEffect[site] = CalculateAnaerobicEffect(drain, ratioPlantAvailableWaterPET, PET, tave);
-            //if (month == 0) //I think this is dealt with already when annual accumulators are reset
-            //    SiteVars.DryDays[site] = 0;
-            //else
-            SiteVars.DryDays[site] += CalculateDryDays(month, beginGrowing, endGrowing, waterEmpty, availableWater, priorWaterAvail);
-
-            return;
-        }
-*/
+       
 
         public static double CalculateSlopeAspectEffect(double slope, double aspect)
         {
@@ -963,6 +684,51 @@ namespace Landis.Extension.Succession.NECN
             //PlugIn.ModelCore.UI.WriteLine("AfterSoilWaterLeaching. totalNLeach={0:0.0}, MineralN={1:0.00}", totalNleached, SiteVars.MineralN[site]);        
 
             return;
+        }
+        /// Actual evapotranspiration from the soil, cm, by Thornthwaite-Mather drawdown (Thornthwaite and Mather 1955).
+        /// The month's water input meets the remaining PET first; the rest of the demand draws on the plant-available
+        /// water stored at the start of the month, which falls as stored * exp(-unmet PET / available capacity).
+        /// </summary>
+        /// <param name="soilWater">Soil water after this month's rain, snowmelt, surface evaporation and storm flow, cm.</param>
+        /// <param name="startSoilWater">Soil water carried over from last month, cm.</param>
+        /// <param name="waterEmpty">Soil water at the wilting point, cm.</param>
+        /// <param name="waterFull">Soil water at field capacity, cm.</param>
+        /// <param name="remainingPET">PET left after snow and surface evaporation, cm.</param>
+        public static double ActualEvapotranspiration(double soilWater, double startSoilWater, double waterEmpty, double waterFull, double remainingPET)
+        {
+            double availableCapacity = waterFull - waterEmpty;
+            double availableNow = Math.Max(soilWater - waterEmpty, 0.0);
+            double monthInput = Math.Max(soilWater - startSoilWater, 0.0);
+            double aet;
+            if (monthInput >= remainingPET)
+                aet = remainingPET;
+            else
+            {
+                double stored = Math.Max(availableNow - monthInput, 0.0);
+                aet = monthInput + stored * (1.0 - Math.Exp(-(remainingPET - monthInput) / availableCapacity));
+            }
+            return Math.Max(Math.Min(aet, availableNow), 0.0);
+        }
+
+        /// <summary>
+        /// Base flow, cm: a share of the water above the wilting point, so that it never drains a soil below the wilting point.
+        /// </summary>
+        public static double BaseFlow(double soilWater, double waterEmpty, double baseFlowFraction)
+        {
+            return Math.Max(soilWater - waterEmpty, 0.0) * Math.Max(baseFlowFraction, 0.0);
+        }
+
+        /// <summary>
+        /// Mean soil water of the month, cm: the mean of the highest soil water (after rain and snowmelt) and the
+        /// end-of-month soil water. The highest is counted up to field capacity only: water above field capacity
+        /// drains within days and leaves the soil by the end of the month, so it is not held through the month.
+        /// Without the cap, a month of heavy snowmelt gave a mean far above field capacity (even above what the soil
+        /// can hold at all), and the species moisture curves, which take this mean as volumetric soil water, read it
+        /// as waterlogged soil. See WATER_BALANCE_CHANGES.md.
+        /// </summary>
+        public static double MeanSoilWater(double waterMax, double soilWater, double waterFull)
+        {
+            return (Math.Min(waterMax, waterFull) + soilWater) / 2.0;
         }
     }
 
